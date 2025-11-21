@@ -117,6 +117,21 @@ export function createEmptyCacheNode(): CacheNode {
   }
 }
 
+export function clearDynamicDataFromCacheNodeTree(
+  existingCache: CacheNode
+): CacheNode {
+  // Copy all the fields from the root cache node, but none of the children.
+  const clone = createEmptyCacheNode()
+  clone.lazyData = existingCache.lazyData
+  clone.rsc = existingCache.rsc
+  clone.prefetchRsc = existingCache.prefetchRsc
+  clone.head = existingCache.head
+  clone.prefetchHead = existingCache.prefetchHead
+  clone.loading = existingCache.loading
+  clone.navigatedAt = existingCache.navigatedAt
+  return clone
+}
+
 function copyNextJsInternalHistoryState(data: any) {
   if (data == null) data = {}
   const currentState = window.history.state

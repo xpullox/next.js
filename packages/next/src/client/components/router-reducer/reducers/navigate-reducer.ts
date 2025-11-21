@@ -164,18 +164,24 @@ export function navigateReducer(
     return handleExternalUrl(state, mutable, href, pendingPush)
   }
 
-  // Temporary glue code between the router reducer and the new navigation
-  // implementation. Eventually we'll rewrite the router reducer to a
-  // state machine.
   const currentUrl = new URL(state.canonicalUrl, location.origin)
+  const seedRoute = null
+  const seedData = null
+  const seedHead = null
   const result = navigateUsingSegmentCache(
     url,
     currentUrl,
     state.cache,
     state.tree,
     state.nextUrl,
+    seedRoute,
+    seedData,
+    seedHead,
     shouldScroll,
     mutable
   )
+  // Temporary glue code between the router reducer and the new navigation
+  // implementation. Eventually we'll rewrite the router reducer to a
+  // state machine.
   return handleNavigationResult(url, state, mutable, pendingPush, result)
 }

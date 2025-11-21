@@ -85,6 +85,9 @@ export function navigate(
   currentCacheNode: CacheNode,
   currentFlightRouterState: FlightRouterState,
   nextUrl: string | null,
+  seedRoute: FulfilledRouteCacheEntry | null,
+  seedData: CacheNodeSeedData | null,
+  seedHead: HeadData | null,
   shouldScroll: boolean,
   accumulation: { collectedDebugInfo?: Array<unknown> }
 ): NavigationResult {
@@ -118,23 +121,7 @@ export function navigate(
     href === window.location.href
 
   const cacheKey = createCacheKey(href, nextUrl)
-  const route = readRouteCacheEntry(now, cacheKey)
-  if (route !== null && route.status === EntryStatus.Fulfilled) {
-    // We have a matching prefetch.
-    const snapshot = readRenderSnapshotFromCache(now, route, route.tree)
-    const prefetchFlightRouterState = snapshot.flightRouterState
-    const prefetchSeedData = snapshot.seedData
-    const headSnapshot = readHeadSnapshotFromCache(now, route)
-    const prefetchHead = headSnapshot.rsc
-    const isPrefetchHeadPartial = headSnapshot.isPartial
-    // TODO: The "canonicalUrl" stored in the cache doesn't include the hash,
-    // because hash entries do not vary by hash fragment. However, the one
-    // we set in the router state *does* include the hash, and it's used to
-    // sync with the actual browser location. To make this less of a refactor
-    // hazard, we should always track the hash separately from the rest of
-    // the URL.
-    const newCanonicalUrl = route.canonicalUrl + url.hash
-    const renderedSearch = route.renderedSearch
+  if (seedRoute !== null) {
     return navigateUsingPrefetchedRouteTree(
       now,
       url,
@@ -143,14 +130,28 @@ export function navigate(
       isSamePageNavigation,
       currentCacheNode,
       currentFlightRouterState,
-      prefetchFlightRouterState,
-      prefetchSeedData,
-      prefetchHead,
-      isPrefetchHeadPartial,
-      newCanonicalUrl,
-      renderedSearch,
-      shouldScroll,
-      url.hash
+      seedRoute,
+      seedData,
+      seedHead,
+      shouldScroll
+    )
+  }
+
+  const route = readRouteCacheEntry(now, cacheKey)
+  if (route !== null && route.status === EntryStatus.Fulfilled) {
+    // We have a matching prefetch.
+    return navigateUsingPrefetchedRouteTree(
+      now,
+      url,
+      currentUrl,
+      nextUrl,
+      isSamePageNavigation,
+      currentCacheNode,
+      currentFlightRouterState,
+      route,
+      seedData,
+      seedHead,
+      shouldScroll
     )
   }
 
@@ -167,18 +168,6 @@ export function navigate(
     const optimisticRoute = requestOptimisticRouteCacheEntry(now, url, nextUrl)
     if (optimisticRoute !== null) {
       // We have an optimistic route tree. Proceed with the normal flow.
-      const snapshot = readRenderSnapshotFromCache(
-        now,
-        optimisticRoute,
-        optimisticRoute.tree
-      )
-      const prefetchFlightRouterState = snapshot.flightRouterState
-      const prefetchSeedData = snapshot.seedData
-      const headSnapshot = readHeadSnapshotFromCache(now, optimisticRoute)
-      const prefetchHead = headSnapshot.rsc
-      const isPrefetchHeadPartial = headSnapshot.isPartial
-      const newCanonicalUrl = optimisticRoute.canonicalUrl + url.hash
-      const newRenderedSearch = optimisticRoute.renderedSearch
       return navigateUsingPrefetchedRouteTree(
         now,
         url,
@@ -187,14 +176,10 @@ export function navigate(
         isSamePageNavigation,
         currentCacheNode,
         currentFlightRouterState,
-        prefetchFlightRouterState,
-        prefetchSeedData,
-        prefetchHead,
-        isPrefetchHeadPartial,
-        newCanonicalUrl,
-        newRenderedSearch,
-        shouldScroll,
-        url.hash
+        optimisticRoute,
+        null,
+        null,
+        shouldScroll
       )
     }
   }
@@ -226,7 +211,9 @@ export function refresh(
   currentFlightRouterState: FlightRouterState,
   currentNextUrl: string | null,
   currentRenderedSearch: string,
-  currentCanonicalUrl: string
+  currentCanonicalUrl: string,
+  seedData: CacheNodeSeedData | null,
+  seedHead: HeadData | null
 ): SuccessfulNavigationResult | NoOpNavigationResult | MPANavigationResult {
   // A refresh is a special case of a navigation where all the dynamic data
   // on the current router is re-fetched. Most of the logic is handled within
@@ -241,7 +228,8 @@ export function refresh(
   const task = startPPRRefresh(
     now,
     currentFlightRouterState,
-    currentNextUrl,
+    seedData,
+    seedHead,
     accumulation
   )
   if (task !== null) {
@@ -304,14 +292,10 @@ function navigateUsingPrefetchedRouteTree(
   isSamePageNavigation: boolean,
   currentCacheNode: CacheNode,
   currentFlightRouterState: FlightRouterState,
-  prefetchFlightRouterState: FlightRouterState,
-  prefetchSeedData: CacheNodeSeedData | null,
-  prefetchHead: HeadData | null,
-  isPrefetchHeadPartial: boolean,
-  canonicalUrl: string,
-  renderedSearch: string,
-  shouldScroll: boolean,
-  hash: string
+  route: FulfilledRouteCacheEntry,
+  seedData: CacheNodeSeedData | null,
+  seedHead: HeadData | null,
+  shouldScroll: boolean
 ): SuccessfulNavigationResult | NoOpNavigationResult | MPANavigationResult {
   // Recursively construct a prefetch tree by reading from the Segment Cache. To
   // maintain compatibility, we output the same data structures as the old
@@ -319,6 +303,22 @@ function navigateUsingPrefetchedRouteTree(
   // TODO: Eventually updateCacheNodeOnNavigation (or the equivalent) should
   // read from the Segment Cache directly. It's only structured this way for now
   // so we can share code with the old prefetching implementation.
+  const snapshot = readRenderSnapshotFromCache(now, route, route.tree)
+  const prefetchFlightRouterState = snapshot.flightRouterState
+  const prefetchData = snapshot.seedData
+  const headSnapshot = readHeadSnapshotFromCache(now, route)
+  const prefetchHead = headSnapshot.rsc
+  const isPrefetchHeadPartial = headSnapshot.isPartial
+  const hash = url.hash
+  // TODO: The "canonicalUrl" stored in the cache doesn't include the hash,
+  // because hash entries do not vary by hash fragment. However, the one
+  // we set in the router state *does* include the hash, and it's used to
+  // sync with the actual browser location. To make this less of a refactor
+  // hazard, we should always track the hash separately from the rest of
+  // the URL.
+  const canonicalUrl = route.canonicalUrl + hash
+  const renderedSearch = route.renderedSearch
+
   const accumulation: NavigationRequestAccumulation = {
     scrollableSegments: [],
     separateRefreshUrls: null,
@@ -329,7 +329,9 @@ function navigateUsingPrefetchedRouteTree(
     currentCacheNode,
     currentFlightRouterState,
     prefetchFlightRouterState,
-    prefetchSeedData,
+    seedData,
+    seedHead,
+    prefetchData,
     prefetchHead,
     isPrefetchHeadPartial,
     isSamePageNavigation,
@@ -579,9 +581,12 @@ async function navigateDynamicallyWithNoPrefetch(
     flightData
   )
 
+  const seedData = null
+  const seedHead = null
+
   // In our simulated prefetch payload, we pretend that there's no seed data
   // nor a prefetch head.
-  const prefetchSeedData = null
+  const prefetchData = null
   const prefetchHead = null
   const isPrefetchHeadPartial = true
 
@@ -596,7 +601,9 @@ async function navigateDynamicallyWithNoPrefetch(
     currentCacheNode,
     currentFlightRouterState,
     prefetchFlightRouterState,
-    prefetchSeedData,
+    seedData,
+    seedHead,
+    prefetchData,
     prefetchHead,
     isPrefetchHeadPartial,
     isSamePageNavigation,

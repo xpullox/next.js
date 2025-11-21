@@ -1,6 +1,9 @@
 import type {
   ActionFlightResponse,
   ActionResult,
+  CacheNode,
+  CacheNodeSeedData,
+  HeadData,
 } from '../../../../shared/lib/app-router-types'
 import { callServer } from '../../../app-call-server'
 import { findSourceMapURL } from '../../../app-find-source-map-url'
@@ -32,16 +35,8 @@ import type {
 } from '../router-reducer-types'
 import { assignLocation } from '../../../assign-location'
 import { createHrefFromUrl } from '../create-href-from-url'
-import { handleExternalUrl } from './navigate-reducer'
-import { applyRouterStatePatchToTree } from '../apply-router-state-patch-to-tree'
-import { isNavigatingToNewRootLayout } from '../is-navigating-to-new-root-layout'
-import type { CacheNode } from '../../../../shared/lib/app-router-types'
-import { handleMutable } from '../handle-mutable'
-import { fillLazyItemsTillLeafWithHead } from '../fill-lazy-items-till-leaf-with-head'
-import { createEmptyCacheNode } from '../../app-router'
+import { handleExternalUrl, handleNavigationResult } from './navigate-reducer'
 import { hasInterceptionRouteInCurrentTree } from './has-interception-route-in-current-tree'
-import { handleSegmentMismatch } from '../handle-segment-mismatch'
-import { refreshInactiveParallelSegments } from '../refetch-inactive-parallel-segments'
 import {
   normalizeFlightData,
   prepareFlightRouterStateForRequest,
@@ -55,7 +50,19 @@ import {
   extractInfoFromServerReferenceId,
   omitUnusedArgs,
 } from '../../../../shared/lib/server-reference-info'
-import { revalidateEntireCache } from '../../segment-cache/cache'
+import {
+  revalidateEntireCache,
+  writeFlightRouterStateIntoCache,
+} from '../../segment-cache/cache'
+import {
+  navigate as navigateUsingSegmentCache,
+  refresh as refreshUsingSegmentCache,
+} from '../../segment-cache/navigation'
+import {
+  createCacheKey,
+  type NormalizedSearch,
+} from '../../segment-cache/cache-key'
+import { clearDynamicDataFromCacheNodeTree } from '../../app-router'
 
 const createFromFetch =
   createFromFetchBrowser as (typeof import('react-server-dom-webpack/client.browser'))['createFromFetch']
@@ -73,11 +80,16 @@ if (
   ).createDebugChannel
 }
 
+// TODO: Refactor to be a discriminated union. Or just get rid of it;
+// fetchServerAction only has one caller, no reason this intermediate type has
+// to exist.
 type FetchServerActionResult = {
   redirectLocation: URL | undefined
   redirectType: RedirectType | undefined
   actionResult: ActionResult | undefined
   actionFlightData: NormalizedFlightData[] | string | undefined
+  actionFlightDataRenderedSearch: NormalizedSearch | undefined
+  actionFlightDataCouldBeIntercepted: boolean | undefined
   isPrerender: boolean
   revalidatedParts: {
     tag: boolean
@@ -198,6 +210,8 @@ async function fetchServerAction(
 
   let actionResult: FetchServerActionResult['actionResult']
   let actionFlightData: FetchServerActionResult['actionFlightData']
+  let actionFlightDataRenderedSearch: FetchServerActionResult['actionFlightDataRenderedSearch']
+  let actionFlightDataCouldBeIntercepted: FetchServerActionResult['actionFlightDataCouldBeIntercepted']
 
   if (isRscResponse) {
     const response: ActionFlightResponse = await createFromFetch(
@@ -212,16 +226,25 @@ async function fetchServerAction(
 
     // An internal redirect can send an RSC response, but does not have a useful `actionResult`.
     actionResult = redirectLocation ? undefined : response.a
-    actionFlightData = normalizeFlightData(response.f)
+    const maybeFlightData = normalizeFlightData(response.f)
+    if (maybeFlightData !== '') {
+      actionFlightData = maybeFlightData
+      actionFlightDataRenderedSearch = response.q as NormalizedSearch
+      actionFlightDataCouldBeIntercepted = response.i
+    }
   } else {
     // An external redirect doesn't contain RSC data.
     actionResult = undefined
     actionFlightData = undefined
+    actionFlightDataRenderedSearch = undefined
+    actionFlightDataCouldBeIntercepted = undefined
   }
 
   return {
     actionResult,
     actionFlightData,
+    actionFlightDataRenderedSearch,
+    actionFlightDataCouldBeIntercepted,
     redirectLocation,
     redirectType,
     revalidatedParts,
@@ -246,8 +269,6 @@ export function serverActionReducer(
   const { resolve, reject } = action
   const mutable: ServerActionMutable = {}
 
-  let currentTree = state.tree
-
   mutable.preserveCustomHistoryState = false
 
   // only pass along the `nextUrl` param (used for interception routes) if the current route was intercepted.
@@ -265,161 +286,58 @@ export function serverActionReducer(
       ? state.previousNextUrl || state.nextUrl
       : null
 
-  const navigatedAt = Date.now()
-
   return fetchServerAction(state, nextUrl, action).then(
     async ({
       actionResult,
       actionFlightData: flightData,
+      actionFlightDataRenderedSearch: flightDataRenderedSearch,
+      actionFlightDataCouldBeIntercepted: flightDataCouldBeIntercepted,
       redirectLocation,
       redirectType,
       revalidatedParts,
     }) => {
-      let redirectHref: string | undefined
-
-      // honor the redirect type instead of defaulting to push in case of server actions.
-      if (redirectLocation) {
-        if (redirectType === RedirectType.replace) {
-          state.pushRef.pendingPush = false
-          mutable.pendingPush = false
-        } else {
-          state.pushRef.pendingPush = true
-          mutable.pendingPush = true
-        }
-
-        redirectHref = createHrefFromUrl(redirectLocation, false)
-        mutable.canonicalUrl = redirectHref
-      }
-
-      if (!flightData) {
-        resolve(actionResult)
-
-        // If there is a redirect but no flight data we need to do a mpaNavigation.
-        if (redirectLocation) {
-          return handleExternalUrl(
-            state,
-            mutable,
-            redirectLocation.href,
-            state.pushRef.pendingPush
-          )
-        }
-        return state
-      }
-
-      if (typeof flightData === 'string') {
-        // Handle case when navigating to page in `pages` from `app`
-        resolve(actionResult)
-
-        return handleExternalUrl(
-          state,
-          mutable,
-          flightData,
-          state.pushRef.pendingPush
-        )
-      }
-
       const actionRevalidated =
         revalidatedParts.paths.length > 0 ||
         revalidatedParts.tag ||
         revalidatedParts.cookie
 
-      // Store whether this action triggered any revalidation
-      // The action queue will use this information to potentially
-      // trigger a refresh action if the action was discarded
-      // (ie, due to a navigation, before the action completed)
+      let existingCache: CacheNode
       if (actionRevalidated) {
+        // Store whether this action triggered any revalidation
+        // The action queue will use this information to potentially
+        // trigger a refresh action if the action was discarded
+        // (ie, due to a navigation, before the action completed)
         action.didRevalidate = true
+
+        // If there was a revalidation, evict the entire prefetch cache.
+        // TODO: Evict only segments with matching tags and/or paths.
+        revalidateEntireCache(state.nextUrl, state.tree)
+
+        // Drop the existing CacheNode tree. This effectively purges all the
+        // dynamic data.
+        // TODO: In the future, dynamic data will be stored in a separate cache,
+        // similar to prefetch data, rather than in the CacheNode tree.
+        existingCache = clearDynamicDataFromCacheNodeTree(state.cache)
+      } else {
+        // Reuse the existing CacheNode tree.
+        existingCache = state.cache
       }
 
-      for (const normalizedFlightData of flightData) {
-        const {
-          tree: treePatch,
-          seedData: cacheNodeSeedData,
-          head,
-          isRootRender,
-        } = normalizedFlightData
-
-        if (!isRootRender) {
-          // TODO-APP: handle this case better
-          console.log('SERVER ACTION APPLY FAILED')
-          resolve(actionResult)
-
-          return state
-        }
-
-        // Given the path can only have two items the items are only the router state and rsc for the root.
-        const newTree = applyRouterStatePatchToTree(
-          // TODO-APP: remove ''
-          [''],
-          currentTree,
-          treePatch,
-          redirectHref ? redirectHref : state.canonicalUrl
-        )
-
-        if (newTree === null) {
-          resolve(actionResult)
-
-          return handleSegmentMismatch(state, action, treePatch)
-        }
-
-        if (isNavigatingToNewRootLayout(currentTree, newTree)) {
-          resolve(actionResult)
-
-          return handleExternalUrl(
-            state,
-            mutable,
-            redirectHref || state.canonicalUrl,
-            state.pushRef.pendingPush
-          )
-        }
-
-        // The server sent back RSC data for the server action, so we need to apply it to the cache.
-        if (cacheNodeSeedData !== null) {
-          const rsc = cacheNodeSeedData[0]
-          const cache: CacheNode = createEmptyCacheNode()
-          cache.rsc = rsc
-          cache.prefetchRsc = null
-          cache.loading = cacheNodeSeedData[2]
-          fillLazyItemsTillLeafWithHead(
-            navigatedAt,
-            cache,
-            // Existing cache is not passed in as server actions have to invalidate the entire cache.
-            undefined,
-            treePatch,
-            cacheNodeSeedData,
-            head
-          )
-
-          mutable.cache = cache
-          revalidateEntireCache(state.nextUrl, newTree)
-          if (actionRevalidated) {
-            await refreshInactiveParallelSegments({
-              navigatedAt,
-              state,
-              updatedTree: newTree,
-              updatedCache: cache,
-              includeNextUrl: Boolean(nextUrl),
-              canonicalUrl: mutable.canonicalUrl || state.canonicalUrl,
-            })
-          }
-        }
-
-        mutable.patchedTree = newTree
-        currentTree = newTree
-      }
-
-      if (redirectLocation && redirectHref) {
+      // Check if the action triggered a redirect.
+      if (redirectLocation) {
         // If the action triggered a redirect, the action promise will be rejected with
         // a redirect so that it's handled by RedirectBoundary as we won't have a valid
         // action result to resolve the promise with. This will effectively reset the state of
         // the component that called the action as the error boundary will remount the tree.
         // The status code doesn't matter here as the action handler will have already sent
         // a response with the correct status code.
+        const redirectHref = createHrefFromUrl(redirectLocation, false)
+        const resolvedRedirectType = redirectType || RedirectType.push
         const redirectError = getRedirectError(
           hasBasePath(redirectHref)
             ? removeBasePath(redirectHref)
             : redirectHref,
-          redirectType || RedirectType.push
+          resolvedRedirectType
         )
         // We mark the error as handled because we don't want the redirect to be tried later by
         // the RedirectBoundary, in case the user goes back and `Activity` triggers the redirect
@@ -428,11 +346,37 @@ export function serverActionReducer(
         // have all the necessary RSC data to render the new page within a single roundtrip.
         ;(redirectError as any).handled = true
         reject(redirectError)
-      } else {
-        resolve(actionResult)
+
+        return redirectOnActionResponse(
+          state,
+          existingCache,
+          redirectLocation,
+          redirectHref,
+          resolvedRedirectType,
+          flightData,
+          flightDataRenderedSearch,
+          flightDataCouldBeIntercepted,
+          mutable
+        )
       }
 
-      return handleMutable(state, mutable)
+      // If there's no redirect, resolve the action with the result.
+      resolve(actionResult)
+
+      if (flightData !== undefined) {
+        // Even though there was no redirect, the server sent back new Flight
+        // data. This is treated like a refresh.
+        // TODO: Right now there's a 1:1 correspondence between when the server
+        // sends back new Flight data and when a navgation/refresh should
+        // occur. However, the server should be able to trigger a re-render
+        // on the client without sending back new Flight data in the same
+        // response. Spilt these into two separate signals in the response.
+        return refreshOnActionResponse(state, flightData, mutable)
+      }
+
+      // The action triggered neither a redirect nor a refresh, so the router
+      // state does not need to be updated.
+      return state
     },
     (e: any) => {
       // When the server action is rejected we don't update the state and instead call the reject handler of the promise.
@@ -440,5 +384,169 @@ export function serverActionReducer(
 
       return state
     }
+  )
+}
+
+function redirectOnActionResponse(
+  state: ReadonlyReducerState,
+  existingCache: CacheNode,
+  redirectUrl: URL,
+  redirectHref: string,
+  redirectType: RedirectType,
+  flightData: NormalizedFlightData[] | string | undefined,
+  flightDataRenderedSearch: NormalizedSearch | undefined,
+  flightDataCouldBeIntercepted: boolean | undefined,
+  mutable: ServerActionMutable
+): ReducerState {
+  // If a Server Action triggers a redirect, we perform a navigation. This is
+  // essentially the same as calling router.push() right after the
+  // action resolves; however, the server may have already sent back new
+  // data that we can use to render the target page. We will "seed" the
+  // navigation with this response; any data that may still be missing will
+  // be fetched using a waterfall request, though this doesn't happen in the
+  // normal case.
+  const pendingPush = redirectType !== RedirectType.replace
+  state.pushRef.pendingPush = pendingPush
+  mutable.pendingPush = pendingPush
+
+  const currentUrl = new URL(state.canonicalUrl, location.origin)
+  const shouldScroll = true
+
+  if (flightData) {
+    if (typeof flightData === 'string') {
+      return handleExternalUrl(
+        state,
+        mutable,
+        redirectUrl.href,
+        state.pushRef.pendingPush
+      )
+    }
+
+    const normalizedFlightData = flightData[0]
+    if (
+      normalizedFlightData !== undefined &&
+      // TODO: Currently the server always renders from the root in
+      // response to a Server Action. In the case of a normal redirect
+      // with no revalidation, it should skip over the shared layouts.
+      normalizedFlightData.isRootRender &&
+      flightDataRenderedSearch !== undefined &&
+      flightDataCouldBeIntercepted !== undefined
+    ) {
+      // The server sent back Flight data as part of the response. We
+      // will use this to render the new page. If this happens to be
+      // only a subset of the data needed to render the new page, we'll
+      // initiate a new fetch, like we would for a normal navigation.
+      const seedData = normalizedFlightData.seedData
+      const seedHead = normalizedFlightData.head
+
+      // Write the FlightRouterState into the cache. This will intentionally
+      // overwrite any existing cached route tree entry, to ensure it's
+      // consistent with the seed data.
+      const now = Date.now()
+      const nextUrl = state.nextUrl
+      const redirectCacheKey = createCacheKey(redirectUrl.href, nextUrl)
+      const seedRoute = writeFlightRouterStateIntoCache(
+        now,
+        redirectCacheKey,
+        redirectHref,
+        normalizedFlightData.tree,
+        flightDataRenderedSearch,
+        flightDataCouldBeIntercepted
+      )
+      const navigationResult = navigateUsingSegmentCache(
+        redirectUrl,
+        currentUrl,
+        existingCache,
+        state.tree,
+        nextUrl,
+        seedRoute,
+        seedData,
+        seedHead,
+        shouldScroll,
+        mutable
+      )
+      return handleNavigationResult(
+        redirectUrl,
+        state,
+        mutable,
+        pendingPush,
+        navigationResult
+      )
+    }
+  }
+
+  // The server performed a redirect, but no Flight data was included in
+  // the response. Perform an MPA navigation.
+  // TODO: We should allow the server to send back a redirect without
+  // embedding Flight data into the response. It may be useful in cases
+  // when there are multiple actions in the router queue and it's not
+  // worth re-rendering the intermediate ones.
+  return handleExternalUrl(
+    state,
+    mutable,
+    redirectUrl.href,
+    state.pushRef.pendingPush
+  )
+}
+
+function refreshOnActionResponse(
+  state: ReadonlyReducerState,
+  flightData: NormalizedFlightData[] | string,
+  mutable: ServerActionMutable
+) {
+  // If a Server Action renders new data _without_ triggering a redirect, we
+  // treat this essentially the same as a refresh. The main difference is that
+  // a client-side `router.refresh()` purges the entire prefetch cache, whereas
+  // a server-side refresh may only evict a subset, e.g. by tag or by path.
+  // TODO: Granular tag-based revalidation in the client cache is not yet
+  // supported; the entire cache is evicted.
+  if (typeof flightData === 'string') {
+    return handleExternalUrl(
+      state,
+      mutable,
+      flightData,
+      state.pushRef.pendingPush
+    )
+  }
+
+  let seedData: CacheNodeSeedData | null = null
+  let seedHead: HeadData | null = null
+  const normalizedFlightData = flightData[0]
+  if (
+    normalizedFlightData !== undefined &&
+    // TODO: Currently the server always renders from the root in response to a
+    // Server Action. We should update it so that in the case of a normal
+    // redirect with no revalidation, it skips over the shared layouts. Like
+    // in a normal navigation.
+    normalizedFlightData.isRootRender
+  ) {
+    // The server sent back Flight data as part of the response. We
+    // will use this to render the new page. If this happens to be
+    // only a subset of the data needed to render the new page, we'll
+    // initiate a new fetch, like we would for a normal navigation.
+    seedData = normalizedFlightData.seedData
+    seedHead = normalizedFlightData.head
+  } else {
+    // We can't seed this refresh. This will trigger a new fetch.
+    seedData = null
+    seedHead = null
+  }
+
+  const currentUrl = new URL(state.canonicalUrl, location.origin)
+  const refreshResult = refreshUsingSegmentCache(
+    currentUrl,
+    state.tree,
+    state.nextUrl,
+    state.renderedSearch,
+    state.canonicalUrl,
+    seedData,
+    seedHead
+  )
+  return handleNavigationResult(
+    currentUrl,
+    state,
+    mutable,
+    false,
+    refreshResult
   )
 }
