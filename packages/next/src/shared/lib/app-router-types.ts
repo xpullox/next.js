@@ -298,6 +298,10 @@ export type NavigationFlightResponse = {
   b: string
   /** flightData */
   f: FlightData
+  /** renderedSearch */
+  q: string
+  /** couldBeIntercepted */
+  i: boolean
   /** prerendered */
   S: boolean
   /** runtimePrefetch - [isPartial, staleTime]. Only present in runtime prefetch responses. */
@@ -312,6 +316,10 @@ export type ActionFlightResponse = {
   b: string
   /** flightData */
   f: FlightData
+  /** renderedSearch */
+  q: string
+  /** couldBeIntercepted */
+  i: boolean
 }
 
 export type RSCPayload =

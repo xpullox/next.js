@@ -868,21 +868,12 @@ function pingBlockedTasks(entry: {
   }
 }
 
-function fulfillRouteCacheEntry(
-  entry: RouteCacheEntry,
-  tree: RouteTree,
-  metadataVaryPath: PageVaryPath,
-  staleAt: number,
-  couldBeIntercepted: boolean,
-  canonicalUrl: string,
-  renderedSearch: NormalizedSearch,
-  isPPREnabled: boolean
-): FulfilledRouteCacheEntry {
+function createMetadataRouteTree(metadataVaryPath: PageVaryPath): RouteTree {
   // The Head is not actually part of the route tree, but other than that, it's
   // fetched and cached like a segment. Some functions expect a RouteTree
   // object, so rather than fork the logic in all those places, we use this
   // "fake" one.
-  const metadata: RouteTree = {
+  const metadataTree: RouteTree = {
     requestKey: HEAD_REQUEST_KEY,
     segment: HEAD_REQUEST_KEY,
     varyPath: metadataVaryPath,
@@ -895,10 +886,23 @@ function fulfillRouteCacheEntry(
     hasLoadingBoundary: HasLoadingBoundary.SubtreeHasNoLoadingBoundary,
     hasRuntimePrefetch: false,
   }
+  return metadataTree
+}
+
+function fulfillRouteCacheEntry(
+  entry: RouteCacheEntry,
+  tree: RouteTree,
+  metadataVaryPath: PageVaryPath,
+  staleAt: number,
+  couldBeIntercepted: boolean,
+  canonicalUrl: string,
+  renderedSearch: NormalizedSearch,
+  isPPREnabled: boolean
+): FulfilledRouteCacheEntry {
   const fulfilledEntry: FulfilledRouteCacheEntry = entry as any
   fulfilledEntry.status = EntryStatus.Fulfilled
   fulfilledEntry.tree = tree
-  fulfilledEntry.metadata = metadata
+  fulfilledEntry.metadata = createMetadataRouteTree(metadataVaryPath)
   fulfilledEntry.staleAt = staleAt
   fulfilledEntry.couldBeIntercepted = couldBeIntercepted
   fulfilledEntry.canonicalUrl = canonicalUrl
@@ -1795,6 +1799,65 @@ export async function fetchSegmentPrefetchesUsingDynamicRequest(
     rejectSegmentEntriesIfStillPending(spawnedEntries, Date.now() + 10 * 1000)
     return null
   }
+}
+
+export function writeFlightRouterStateIntoCache(
+  now: number,
+  key: RouteCacheKey,
+  canonicalUrl: string,
+  flightRouterState: FlightRouterState,
+  renderedSearch: NormalizedSearch,
+  couldBeIntercepted: boolean
+): FulfilledRouteCacheEntry {
+  const acc: RouteTreeAccumulator = { metadataVaryPath: null }
+  const tree = convertRootFlightRouterStateToRouteTree(
+    flightRouterState,
+    renderedSearch,
+    acc
+  )
+  const metadataVaryPath = acc.metadataVaryPath
+  if (metadataVaryPath === null) {
+    // TODO: Move this check to earlier in the response handling logic
+    throw new Error('Internal Next.js error: Missing page segment.')
+  }
+
+  const staleTimeMs = STATIC_STALETIME_MS
+
+  const entry: FulfilledRouteCacheEntry = {
+    canonicalUrl,
+    status: EntryStatus.Fulfilled,
+    blockedTasks: null,
+    tree: tree,
+    metadata: createMetadataRouteTree(metadataVaryPath),
+    couldBeIntercepted,
+    isPPREnabled: !!process.env.__NEXT_CACHE_COMPONENTS,
+    renderedSearch,
+
+    // Map-related fields
+    ref: null,
+    size: 0,
+    staleAt: now + staleTimeMs,
+    version: getCurrentCacheVersion(),
+  }
+
+  // Insert the route tree into the cache. This will override any
+  // existing entry.
+  //
+  // NOTE: We only do this if Cache Components is enabled, because if it's not,
+  // then we don't have enough information to know whether the route supports
+  // per-segment prefetching without performing an actual prefetch. Whereas when
+  // Cache Component is enabled, per-segment prefetches are always supported.
+  if (process.env.__NEXT_CACHE_COMPONENTS) {
+    const varyPath: RouteVaryPath = getRouteVaryPath(
+      key.pathname,
+      key.search,
+      key.nextUrl
+    )
+    const isRevalidation = false
+    setInCacheMap(routeCacheMap, varyPath, entry, isRevalidation)
+  }
+
+  return entry
 }
 
 function writeDynamicTreeResponseIntoCache(
